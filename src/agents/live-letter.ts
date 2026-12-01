@@ -6,7 +6,7 @@ import type { Db } from '../db/client.ts';
 import { kpis } from '../db/schema.ts';
 import { callJson, withLlmScope } from '../llm.ts';
 import { sendMessage } from '../telegram.ts';
-import { calendarConfig, ensureStandCalendar, listStandMeetings, putEvent } from '../yandex/calendar.ts';
+import { calendarConfig, deleteByUid, ensureStandCalendar, eventHrefs, listStandMeetings, putEvent } from '../yandex/calendar.ts';
 import { eventFile, meetingStart, readMeetings, standEvent } from './materials.ts';
 import { dateWords, shiftDay } from './scene.ts';
 
@@ -126,6 +126,19 @@ export async function placeInvite(
 ): Promise<{ summary: string; note: string }> {
   const [event] = readMeetings(invite);
   if (!event) return { summary: 'Приглашение без даты и времени', note: '' };
+  const method = /^METHOD:(.+)$/im.exec(invite)?.[1]?.trim().toUpperCase() ?? 'REQUEST';
+  // Ответ участника — не приглашение. Отмена убирает встречу из календаря.
+  if (method === 'REPLY') return { summary: `Ответ на приглашение «${event.summary}»`, note: '' };
+  if (method === 'CANCEL') {
+    let removed = false;
+    if (calendarConfig()) {
+      const href = await ensureStandCalendar();
+      removed = await deleteByUid(await eventHrefs(href), `${leaderId}:invite:${event.uid || `${event.startsAt}-${event.summary}`}`);
+    }
+    const summary = `Встреча «${event.summary}» отменена${removed ? ', убрана из календаря' : ''}.`;
+    if (chatId && removed) await sendMessage(`🗑 ${from.name}: ${summary}`.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'), chatId).catch(() => undefined);
+    return { summary, note: '' };
+  }
   const organizer = /^ORGANIZER[^:\r\n]*:(?:mailto:)?(.+)$/im.exec(invite.replace(/\r?\n[ \t]/g, ''))?.[1]?.trim() ?? '';
   const when = `${dateWords(event.startsAt.slice(0, 10))}, ${event.startsAt.slice(11, 16)}, ${event.minutes} мин`;
   let clash: string[] = [];
