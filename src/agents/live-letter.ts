@@ -3,10 +3,10 @@
 // Имена, показатели и даты берутся из письма и данных руководителя, в коде их нет.
 import { and, eq } from 'drizzle-orm';
 import type { Db } from '../db/client.ts';
-import { kpis } from '../db/schema.ts';
+import { kpis, meetings } from '../db/schema.ts';
 import { callJson, withLlmScope } from '../llm.ts';
 import { sendMessage } from '../telegram.ts';
-import { calendarConfig, deleteByUid, ensureStandCalendar, eventHrefs, listStandMeetings, putEvent } from '../yandex/calendar.ts';
+import { calendarConfig, deleteByUid, ensureStandCalendar, eventHrefs, listStandMeetings, putEvent, readEventAt, writeEventAt } from '../yandex/calendar.ts';
 import { eventFile, meetingStart, readMeetings, standEvent } from './materials.ts';
 import { dateWords, shiftDay } from './scene.ts';
 
@@ -14,12 +14,13 @@ export interface LetterSort {
   material: boolean;
   meeting: { title: string; date: string; time: string };
   kpi: { id: string; fact: number | null };
+  move: { title: string; fromDate: string; fromTime: string; toDate: string; toTime: string } | null;
 }
 
 const sortSchema = {
   type: 'object',
   additionalProperties: false,
-  required: ['вид', 'встреча', 'показатель'],
+  required: ['вид', 'встреча', 'показатель', 'перенос'],
   properties: {
     вид: { type: 'string', enum: ['обычное', 'материал_встречи'] },
     встреча: {
@@ -33,6 +34,19 @@ const sortSchema = {
       additionalProperties: false,
       required: ['id', 'факт'],
       properties: { id: { type: 'string' }, факт: { type: ['number', 'null'] } },
+    },
+    перенос: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['есть', 'название', 'было_дата', 'было_время', 'стало_дата', 'стало_время'],
+      properties: {
+        есть: { type: 'boolean' },
+        название: { type: 'string' },
+        было_дата: { type: 'string' },
+        было_время: { type: 'string' },
+        стало_дата: { type: 'string' },
+        стало_время: { type: 'string' },
+      },
     },
   },
 } as const;
@@ -53,12 +67,18 @@ export async function sortLetter(
   const result = await withLlmScope(
     { agent: 'k2', leaderId, operationId: `k2-sort:${letterId}`, title: `Вид письма: ${letter.subject}`.slice(0, 180) },
     () =>
-      callJson<{ вид: string; встреча: { название: string; дата: string; время: string }; показатель: { id: string; факт: number | null } }>({
+      callJson<{
+        вид: string;
+        встреча: { название: string; дата: string; время: string };
+        показатель: { id: string; факт: number | null };
+        перенос: { есть: boolean; название: string; было_дата: string; было_время: string; стало_дата: string; стало_время: string };
+      }>({
         purpose: `k2-sort:${letterId}`,
         system: [
           'Ты смотришь письмо сотрудника руководителю.',
           'вид: «материал_встречи», если письмо целиком — протокол, итоги или расшифровка прошедшей встречи (кто был, что решили, кто что делает). Иначе «обычное». Просьба, статус или вопрос со ссылкой на встречу — «обычное».',
           'встреча: для материала — название встречи коротко, дата ГГГГ-ММ-ДД и время ЧЧ:ММ, когда она прошла; «сегодня» — это день, указанный ниже. Чего нет — пустая строка. Для обычного письма — пустые строки.',
+          'перенос: есть — true, если сотрудник просит перенести существующую встречу на другое время. название — как он её называет; было_дата и стало_дата ГГГГ-ММ-ДД, было_время и стало_время ЧЧ:ММ; день недели и «завтра» считай от дня, указанного ниже; если новая дата не названа — та же, что была. Нет переноса — false и пустые строки.',
           'показатель: если сотрудник прямо называет фактическое значение своего показателя из списка за текущую неделю — id из списка и число. Иначе id «нет» и факт null. Не выводи число из намёков.',
         ].join(' '),
         user: [
@@ -84,7 +104,66 @@ export async function sortLetter(
       time: /^\d{2}:\d{2}$/.test(data?.встреча?.время ?? '') ? data.встреча.время : '',
     },
     kpi: { id: kpiId, fact: kpiId ? fact : null },
+    move: moveOf(data?.перенос),
   };
+}
+
+function moveOf(raw: { есть: boolean; название: string; было_дата: string; было_время: string; стало_дата: string; стало_время: string } | undefined): LetterSort['move'] {
+  if (!raw?.есть) return null;
+  const day = /^\d{4}-\d{2}-\d{2}$/;
+  const hour = /^\d{2}:\d{2}$/;
+  if (!day.test(raw.было_дата) || !hour.test(raw.было_время) || !hour.test(raw.стало_время)) return null;
+  return { title: raw.название.trim(), fromDate: raw.было_дата, fromTime: raw.было_время, toDate: day.test(raw.стало_дата) ? raw.стало_дата : raw.было_дата, toTime: raw.стало_время };
+}
+
+function localStamp(day: string, time: string): string {
+  return `${day.replace(/-/g, '')}T${time.replace(':', '')}00`;
+}
+
+// Перенос встречи по просьбе сотрудника: встреча ищется в календаре «Стенд» по дню и времени, новое время не должно пересекаться с другими.
+// Получилось — меняется только время события и строка встречи в базе. Нет — причина, и письмо уходит руководителю.
+export async function moveMeeting(db: Db, leaderId: string, move: NonNullable<LetterSort['move']>): Promise<{ ok: boolean; text: string }> {
+  if (!calendarConfig()) return { ok: false, text: 'календарь не подключён' };
+  const href = await ensureStandCalendar();
+  const all = await listStandMeetings(href);
+  const was = `${move.fromDate}T${move.fromTime}`;
+  const words = move.title.toLowerCase().split(/[^a-zа-яё0-9]+/i).filter((word) => word.length > 3);
+  const same = all.filter((row) => row.startsAt === was);
+  const found = same.find((row) => words.some((word) => row.summary.toLowerCase().includes(word))) ?? (same.length === 1 ? same[0] : undefined);
+  if (!found) return { ok: false, text: `встречи ${move.title ? `«${move.title}» ` : ''}${dateWords(move.fromDate)} в ${move.fromTime} в календаре нет` };
+  const start = meetingStart(`${move.toDate}T${move.toTime}`).getTime();
+  const end = start + found.minutes * 60_000;
+  const clash = all
+    .filter((row) => row.uid !== found.uid)
+    .filter((row) => {
+      const s = meetingStart(row.startsAt).getTime();
+      return s < end && s + row.minutes * 60_000 > start;
+    })
+    .map((row) => `${row.summary} (${row.startsAt.slice(11, 16)})`);
+  if (clash.length) return { ok: false, text: `в ${move.toTime} ${dateWords(move.toDate)} занято: ${clash.join('; ')}` };
+  const hrefs = await eventHrefs(href);
+  const at = hrefs.get(found.uid);
+  if (!at) return { ok: false, text: 'встреча в календаре не найдена по номеру' };
+  const endTime = new Date(end + 3 * 3_600_000).toISOString();
+  // Время меняется только внутри VEVENT: в блоке часового пояса тоже есть DTSTART.
+  const raw = await readEventAt(at);
+  const cut = raw.search(/BEGIN:VEVENT/i);
+  if (cut < 0) return { ok: false, text: 'встреча в календаре без времени' };
+  const ics =
+    raw.slice(0, cut) +
+    raw
+      .slice(cut)
+      .replace(/^DTSTART[^:\r\n]*:.*$/m, `DTSTART;TZID=Europe/Moscow:${localStamp(move.toDate, move.toTime)}`)
+      .replace(/^DTEND[^:\r\n]*:.*$/m, `DTEND;TZID=Europe/Moscow:${localStamp(endTime.slice(0, 10), endTime.slice(11, 16))}`);
+  await writeEventAt(at, ics);
+  const prefix = `${leaderId}:`;
+  if (found.uid.startsWith(prefix)) {
+    await db
+      .update(meetings)
+      .set({ startsAt: `${move.toDate}T${move.toTime}`, endsAt: `${endTime.slice(0, 10)}T${endTime.slice(11, 16)}` })
+      .where(and(eq(meetings.leaderId, leaderId), eq(meetings.uid, found.uid.slice(prefix.length))));
+  }
+  return { ok: true, text: `«${found.summary}» перенесена: ${dateWords(move.fromDate)} ${move.fromTime} → ${dateWords(move.toDate)} ${move.toTime}` };
 }
 
 // Имя источника протокола из письма — в том же виде, что у файла расшифровки: по нему протокол находит встречу и тему.

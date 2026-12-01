@@ -43,6 +43,18 @@ export async function putEvent(calendarHref: string, file: string, ics: string):
   }
 }
 
+// Событие целиком по его адресу в календаре и запись обратно по тому же адресу: перенос встречи меняет только время.
+export async function readEventAt(href: string): Promise<string> {
+  const response = await caldav('GET', href);
+  if (!response.ok) throw new Error(`Встреча не прочитана (${response.status})`);
+  return response.text();
+}
+
+export async function writeEventAt(href: string, ics: string): Promise<void> {
+  const response = await caldav('PUT', href, ics, 'text/calendar; charset=utf-8');
+  if (response.status !== 201 && response.status !== 204 && response.status !== 200) throw new Error(`Встреча не записана (${response.status})`);
+}
+
 // Яндекс хранит событие под своим адресом (по UID), а не под именем файла из PUT, поэтому удаляем по UID.
 export async function eventHrefs(calendarHref: string): Promise<Map<string, string>> {
   const response = await caldav('REPORT', calendarHref, reportBody(), 'application/xml');

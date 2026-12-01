@@ -64,7 +64,7 @@ import { listFlowRules } from './week.ts';
 import { deferIsDue, parseDeferDate, performRefusal } from './decision.ts';
 import { clockFor, dateWords, letterMoment, moscowStamp } from './scene.ts';
 import { changeWords, termChanges, type TermChange } from './terms.ts';
-import { applyKpiFact, materialSource, placeInvite, sortLetter, type LetterSort } from './live-letter.ts';
+import { applyKpiFact, materialSource, moveMeeting, placeInvite, sortLetter, type LetterSort } from './live-letter.ts';
 import { writeProtocol } from './protocol.ts';
 
 const DUMMY: ModelVerdict = {
@@ -332,6 +332,21 @@ export async function pullInbox(db: Db, leaderId: string, letters: MailboxLetter
         : await reviewDraft(leaderId, letter.id, letterForCheck(letter, person ? { position: person.position, role: person.role } : null), facts, ruled.draft);
       ruled = { ...ruled, draft: check.draft };
       ruled = keepForLeader(ruled, check);
+      // Помощник согласился на перенос встречи: переносит её в календаре. Не вышло — без руководителя не отвечает.
+      if (sorted?.move && ruled.send && ruled.kind === 'вернуть') {
+        const moved = await moveMeeting(db, leaderId, sorted.move).catch((err: unknown) => ({ ok: false, text: err instanceof Error ? err.message : 'календарь не ответил' }));
+        ruled = moved.ok
+          ? { ...ruled, context: [ruled.context, `Календарь: ${moved.text}`].filter(Boolean).join('\n') }
+          : {
+              ...ruled,
+              kind: 'нужен_руководитель',
+              ask: true,
+              send: false,
+              summary: `Перенос встречи не сделан: ${moved.text}`,
+              recommendation: 'Решите, куда перенести встречу, и ответьте сотруднику.',
+              basis: `Помощник согласился бы на перенос, но ${moved.text}`,
+            };
+      }
 
       if (ruled.ask) {
         await db.insert(decisions).values({
