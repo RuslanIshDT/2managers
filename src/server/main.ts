@@ -49,23 +49,34 @@ await boss.work('focus-morning', async () => {
 await boss.schedule('focus-morning', '30 8 * * *', {}, { tz: 'Europe/Moscow' });
 // Прежняя пятничная отправка в 17:00 слала копию утра; расписание лежит в базе pg-boss, поэтому снимается явно.
 await boss.unschedule('focus-friday');
-await boss.createQueue('inbox-poll');
-await boss.work('inbox-poll', async () => {
-  let letters;
+// Ящик читается каждые 10 секунд (01.12, T121): письмо разбирается сразу, а не в начале следующей минуты.
+// Прежнее расписание раз в минуту лежит в базе pg-boss, поэтому снимается явно. Новый круг не начинается, пока идёт прежний.
+await boss.unschedule('inbox-poll').catch(() => undefined);
+let polling = false;
+const pollInbox = async () => {
+  if (polling) return;
+  polling = true;
   try {
-    letters = await readSyntheticInbox();
+    let letters;
+    try {
+      letters = await readSyntheticInbox();
+    } catch (err) {
+      console.error('Ящик не прочитан', err instanceof Error ? err.message : err);
+      return;
+    }
+    const bound = await db.select({ id: leaders.id, chat: leaders.telegramChatId }).from(leaders);
+    const inboxOwner = bound.find((row) => row.chat)?.id;
+    for (const row of bound) {
+      if (row.id !== inboxOwner) continue;
+      await pullInbox(db, row.id, letters.filter((letter) => letter.marked === false), 3);
+    }
   } catch (err) {
-    console.error('Ящик не прочитан', err);
-    return;
+    console.error('Разбор ящика прервался', err instanceof Error ? err.message : err);
+  } finally {
+    polling = false;
   }
-  const bound = await db.select({ id: leaders.id, chat: leaders.telegramChatId }).from(leaders);
-  const inboxOwner = bound.find((row) => row.chat)?.id;
-  for (const row of bound) {
-    if (row.id !== inboxOwner) continue;
-    await pullInbox(db, row.id, letters.filter((letter) => letter.marked === false), 1);
-  }
-});
-await boss.schedule('inbox-poll', '* * * * *', {}, { tz: 'Europe/Moscow' });
+};
+setInterval(() => void pollInbox(), Number(process.env.INBOX_POLL_SECONDS ?? 10) * 1000);
 await boss.createQueue('protocol');
 await boss.work<{ leaderId: string }>('protocol', async (jobs) => {
   for (const job of jobs) {
