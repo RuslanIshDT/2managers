@@ -880,11 +880,12 @@ async function latestTranscript(dir: string): Promise<{ name: string; text: stri
   return { name: picked, text: text.slice(0, MAX_TRANSCRIPT) };
 }
 
-export async function writeProtocol(db: Db, leaderId: string, dir = `data/${leaderId}/meetings`): Promise<{ id: string }> {
+// given — материал встречи из письма (протокол или расшифровка); имя в том же виде, что у файла расшифровки.
+export async function writeProtocol(db: Db, leaderId: string, dir = `data/${leaderId}/meetings`, given?: { name: string; text: string }): Promise<{ id: string }> {
   const [leader] = await db.select().from(leaders).where(eq(leaders.id, leaderId)).limit(1);
   if (!leader?.telegramChatId) throw new Error('Telegram-чат руководителя не привязан');
   const arrived = new Date();
-  const source = await latestTranscript(dir);
+  const source = given ? { name: given.name, text: given.text.slice(0, MAX_TRANSCRIPT) } : await latestTranscript(dir);
   const meeting = meetingOfSource(source.name);
   const staff = await db.select({ name: people.name, position: people.position }).from(people).where(eq(people.leaderId, leaderId));
   // Контекст темы: прошлый протокол этой же серии встреч, задачи из него, письма участников за неделю, правки руководителя к протоколам.
@@ -908,7 +909,7 @@ export async function writeProtocol(db: Db, leaderId: string, dir = `data/${lead
     () => callJson<unknown>({
     purpose: `protocol:${leaderId}`,
     system: [
-      'Ты пишешь протокол встречи по расшифровке.',
+      'Ты пишешь протокол встречи по расшифровке или по готовым итогам встречи от участника.',
       'Тема, участники, короткие заметки, решения, дальнейшие шаги, предложения помощника и открытые вопросы.',
       'Не выдумывай людей, решений и времени, которых нет в тексте. Пункт заметок, решений и открытых вопросов короче 250 знаков.',
       'Участников называй полным именем из списка людей руководителя.',

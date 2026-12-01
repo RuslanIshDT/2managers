@@ -64,6 +64,8 @@ import { listFlowRules } from './week.ts';
 import { deferIsDue, parseDeferDate, performRefusal } from './decision.ts';
 import { clockFor, dateWords, letterMoment, moscowStamp } from './scene.ts';
 import { changeWords, termChanges, type TermChange } from './terms.ts';
+import { applyKpiFact, materialSource, placeInvite, sortLetter, type LetterSort } from './live-letter.ts';
+import { writeProtocol } from './protocol.ts';
 
 const DUMMY: ModelVerdict = {
   действие: 'в_сводку',
@@ -175,6 +177,16 @@ export async function pullInbox(db: Db, leaderId: string, letters: MailboxLetter
       if (seen.has(letter.messageId)) continue;
       const moment = letterMoment(letter.received, letter.marked !== false, clock);
       const stamp = moscowStamp(moment);
+      // Приглашение могла прислать служба календаря: отправитель — организатор из самого приглашения.
+      if (letter.invite && !persons.some((row) => personAddresses(row).includes(letter.fromEmail.toLowerCase()))) {
+        const organizer = /^ORGANIZER([^:\r\n]*):(?:mailto:)?(.+)$/im.exec(letter.invite.replace(/\r?\n[ \t]/g, ''));
+        const address = organizer?.[2]?.trim().toLowerCase() ?? '';
+        const known = persons.find((row) => personAddresses(row).includes(address));
+        if (known) {
+          letter.fromEmail = address;
+          letter.fromName = known.name;
+        }
+      }
       const person = persons.find((row) => personAddresses(row).includes(letter.fromEmail.toLowerCase()));
       // Внутреннее письмо — от человека организации (подчинённый, коллега, начальник); остальные — внешние.
       const inside = Boolean(person && person.role !== 'руководитель');
@@ -196,7 +208,27 @@ export async function pullInbox(db: Db, leaderId: string, letters: MailboxLetter
       const covered = letterHits(letter, authority);
       const fromAudience = personInAudience(audiences, { name: letter.fromName, email: letter.fromEmail });
       const copyOnly = (letter.to?.length ?? 0) > 0 && !letter.to!.some((address) => leaderAddresses.has(address));
-      if (copyOnly) {
+      // Письмо подчинённого: протокол или расшифровка встречи? Называет ли он факт своего показателя за неделю?
+      const ownKpi = person ? kpiRows.filter((row) => row.personId === person.externalId) : [];
+      let sorted: LetterSort | null = null;
+      if (!letter.invite && !copyOnly && inside && person?.role === 'подчинённый') {
+        sorted = await sortLetter(leaderId, letter.id, letter, ownKpi, clock.today).catch((err: unknown) => {
+          console.error('Вид письма не определён', letter.id, err instanceof Error ? err.message : err);
+          return null;
+        });
+      }
+      if (letter.invite) {
+        const placed = await placeInvite(leaderId, letter.invite, { name: letter.fromName, email: letter.fromEmail }, leaderRow.telegramChatId ?? '');
+        ruled = { ...copyRuling(false), summary: placed.summary, basis: 'Приглашение на встречу: помощник ставит его в календарь и сообщает в Telegram о пересечениях' };
+      } else if (sorted?.material) {
+        const source = materialSource(sorted.meeting, letter.subject, clock.today, stamp);
+        const written = await writeProtocol(db, leaderId, undefined, { name: source, text: `${letter.subject}\n\n${letter.body}` });
+        ruled = {
+          ...copyRuling(false),
+          summary: `Материал встречи от ${letter.fromName}: протокол ${written.id} отправлен на утверждение в Telegram`,
+          basis: 'Протокол или расшифровка встречи: после «Утвердить» поручения уходят в Трекер, новые встречи — в календарь, участникам — письма',
+        };
+      } else if (copyOnly) {
         ruled = copyRuling(letter.cc?.some((address) => leaderAddresses.has(address)) ?? false);
       } else if (covered && covered.effect !== 'карточка' && !blocked && !fromAudience) {
         ruled = {
@@ -406,6 +438,10 @@ export async function pullInbox(db: Db, leaderId: string, letters: MailboxLetter
         });
       }
 
+      if (sorted?.kpi.id && sorted.kpi.fact !== null && person) {
+        const fact = await applyKpiFact(db, leaderId, person.externalId, sorted.kpi.id, sorted.kpi.fact, clock.today).catch(() => '');
+        if (fact) ruled = { ...ruled, context: [ruled.context, `Показатель обновлён по письму: ${fact}`].filter(Boolean).join('\n') };
+      }
       await db.insert(mailIn).values({
         leaderId,
         messageId: letter.messageId,
@@ -909,11 +945,21 @@ export async function requestFeed(db: Db, leaderId: string, options: { offset?: 
 export async function deliverReply(name: string, email: string, subject: string, draft: string) {
   const cfg = mailConfig();
   if (!cfg) throw new Error('Яндекс Почта не настроена');
+  if (realRecipient(email)) {
+    await sendMail(email, `Re: ${subject}`, draft);
+    return;
+  }
   await sendMail(
     cfg.user,
     `Re: ${subject}`,
     `Кому: ${name} <${email}>\nСтенд отправляет письма помощника в тестовый ящик, получатель назван выше.\n\n${draft}`,
   );
+}
+
+// Адреса, куда стенд отправляет письма помощника по-настоящему (MAIL_REAL_RECIPIENTS в .env, через запятую). Остальные — в тестовый ящик.
+export function realRecipient(email: string, list = process.env.MAIL_REAL_RECIPIENTS ?? ''): boolean {
+  const wanted = email.trim().toLowerCase();
+  return Boolean(wanted) && list.split(/[,;\s]+/).map((value) => value.trim().toLowerCase()).filter(Boolean).includes(wanted);
 }
 
 // Пересылка сотруднику, чьё это дело: записка помощника и исходное письмо.
@@ -924,13 +970,12 @@ export async function deliverForward(
 ) {
   const cfg = mailConfig();
   if (!cfg) throw new Error('Яндекс Почта не настроена');
+  const real = realRecipient(to.email);
   await sendMail(
-    cfg.user,
+    real ? to.email : cfg.user,
     `Fwd: ${letter.subject}`,
     [
-      `Кому: ${to.name} <${to.email}>`,
-      'Стенд отправляет письма помощника в тестовый ящик, получатель назван выше.',
-      '',
+      ...(real ? [] : [`Кому: ${to.name} <${to.email}>`, 'Стенд отправляет письма помощника в тестовый ящик, получатель назван выше.', '']),
       note,
       '',
       '---------- Пересланное письмо ----------',

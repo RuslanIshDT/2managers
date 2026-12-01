@@ -84,6 +84,8 @@ export interface MailboxLetter extends SyntheticLetter {
   // Адреса из заголовков «Кому» и «Копия», в нижнем регистре.
   to?: string[];
   cc?: string[];
+  // Приглашение на встречу: часть text/calendar письма (так шлют Яндекс Календарь, Outlook, Google).
+  invite?: string;
 }
 
 // «Иван <a@b.ru>, "Ольга, отдел" <c@d.ru>, e@f.ru» → адреса.
@@ -118,6 +120,7 @@ export function parseMailboxSource(source: string): MailboxLetter | null {
   if (splitAt < 0) return null;
   const headers = text.slice(0, splitAt);
   const body = readableText(text);
+  const invite = collectText(text).find((part) => part.kind === 'calendar')?.text;
   const lines = body.split('\n');
   const marker = /^синтетика\s+([A-Za-z0-9_-]+)\s*$/.exec(lines[0] ?? '');
   const fromLine = /^От:\s*(.+?)\s*<([^>]+)>\s*$/.exec(lines[1] ?? '');
@@ -156,6 +159,7 @@ export function parseMailboxSource(source: string): MailboxLetter | null {
     marked: false,
     to,
     cc,
+    ...(invite && /BEGIN:VEVENT/i.test(invite) ? { invite } : {}),
   };
 }
 
@@ -312,7 +316,7 @@ function readableText(source: string): string {
   return (plain ?? html)?.text.trim() ?? '';
 }
 
-function collectText(chunk: string): { kind: 'plain' | 'html'; text: string }[] {
+function collectText(chunk: string): { kind: 'plain' | 'html' | 'calendar'; text: string }[] {
   const splitAt = chunk.indexOf('\n\n');
   if (splitAt < 0) return [];
   const headers = chunk.slice(0, splitAt);
@@ -324,8 +328,12 @@ function collectText(chunk: string): { kind: 'plain' | 'html'; text: string }[] 
     if (!boundary) return [];
     return splitByBoundary(raw, boundary).flatMap((part) => collectText(part));
   }
-  if (headerValue(headers, 'content-disposition').toLowerCase().startsWith('attachment')) return [];
   const charset = /charset="?([^";]+)"?/i.exec(typeHeader)?.[1] ?? 'utf-8';
+  const named = /\.ics"?\s*$/i.test(/name="?([^";]+)"?/i.exec(`${typeHeader}; ${headerValue(headers, 'content-disposition')}`)?.[0] ?? '');
+  if (mime === 'text/calendar' || mime === 'application/ics' || named) {
+    return [{ kind: 'calendar', text: decodeTransfer(raw, headerValue(headers, 'content-transfer-encoding'), charset) }];
+  }
+  if (headerValue(headers, 'content-disposition').toLowerCase().startsWith('attachment')) return [];
   const text = decodeTransfer(raw, headerValue(headers, 'content-transfer-encoding'), charset);
   if (mime === 'text/plain') return [{ kind: 'plain', text }];
   if (mime === 'text/html') return [{ kind: 'html', text: stripHtml(text) }];
